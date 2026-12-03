@@ -116,6 +116,7 @@ OrtStatus* OpenVINOEpPluginFactory::ParseHardwareDeviceTypeFilter(const char* va
 
 OpenVINOEpPluginFactory::OpenVINOEpPluginFactory(const std::string& ov_metadevice_name, bool allow_virtual_devices,
                                                  std::set<OrtHardwareDeviceType> hardware_device_type_filter,
+                                                 std::optional<VirtualGpuTarget> virtual_gpu_target,
                                                  std::shared_ptr<ov::Core> core, const OrtLogger* logger)
     : OrtEpFactory{},
       ep_name_(ov_metadevice_name.empty() ? provider_name_ : std::string(provider_name_) + "." + ov_metadevice_name),
@@ -126,7 +127,8 @@ OpenVINOEpPluginFactory::OpenVINOEpPluginFactory(const std::string& ov_metadevic
       raw_logger_(logger),
       logger_(logger),
       allow_virtual_devices_(allow_virtual_devices),
-      hardware_device_type_filter_(std::move(hardware_device_type_filter)) {
+      hardware_device_type_filter_(std::move(hardware_device_type_filter)),
+      virtual_gpu_target_(std::move(virtual_gpu_target)) {
   OrtEpFactory::GetName = OVEP_API_ENTRY(OpenVINOEpPluginFactory, GetName);
   OrtEpFactory::GetVendor = OVEP_API_ENTRY(OpenVINOEpPluginFactory, GetVendor);
   OrtEpFactory::GetSupportedDevices = OVEP_API_ENTRY(OpenVINOEpPluginFactory, GetSupportedDevices);
@@ -167,17 +169,39 @@ const std::vector<std::string>& OpenVINOEpPluginFactory::GetOvMetaDevices() {
 OrtStatus* OpenVINOEpPluginFactory::GetSupportedVirtualDevices(OrtEpDevice** ep_devices,
                                                                size_t max_ep_devices,
                                                                size_t* p_num_ep_devices) {
-  // Virtual devices are always NPU-typed; skip entirely if NPU is excluded by the filter.
-  if (!hardware_device_type_filter_.empty() && !hardware_device_type_filter_.contains(OrtHardwareDeviceType_NPU)) {
+  if (IsMetaDeviceFactory()) {
     return nullptr;
   }
 
-  if (!IsMetaDeviceFactory()) {
-    size_t& num_ep_devices = *p_num_ep_devices;
+  const auto type_allowed = [this](OrtHardwareDeviceType type) {
+    return hardware_device_type_filter_.empty() || hardware_device_type_filter_.contains(type);
+  };
 
-    Ort::KeyValuePairs hw_metadata{};
-    hw_metadata.Add(kOrtHardwareDevice_MetadataKey_IsVirtual, "1");
+  size_t& num_ep_devices = *p_num_ep_devices;
 
+  Ort::KeyValuePairs hw_metadata{};
+  hw_metadata.Add(kOrtHardwareDevice_MetadataKey_IsVirtual, "1");
+
+  // A virtual GPU is offered only when the host described the target device: unlike NPU there
+  // is no fixed platform table, the GPU plugin needs the full device descriptor to compile.
+  if (virtual_gpu_target_ && type_allowed(OrtHardwareDeviceType_GPU) && num_ep_devices < max_ep_devices) {
+    OrtHardwareDevice* hw_device = nullptr;
+    OVEP_RETURN_IF_ERROR(ep_api.CreateHardwareDevice(OrtHardwareDeviceType_GPU, vendor_id_, virtual_gpu_target_->device_id, vendor_, hw_metadata, &hw_device));
+
+    hw_devices_.emplace_back(hw_device, [this](OrtHardwareDevice* hw_device) {
+      ep_api.ReleaseHardwareDevice(hw_device);
+    });
+
+    Ort::KeyValuePairs ep_metadata{};
+    ep_metadata.Add("ov_device", "GPU");
+
+    OrtEpDevice* ep_device = nullptr;
+    OVEP_RETURN_IF_ERROR(ep_api.CreateEpDevice(this, hw_device, ep_metadata, /* ep_options */ {}, &ep_device));
+
+    ep_devices[num_ep_devices++] = ep_device;
+  }
+
+  if (type_allowed(OrtHardwareDeviceType_NPU)) {
     // No need for a runtime version check before calling CreateHardwareDevice or ReleaseHardwareDevice because these funtions will only be called
     // when allow_virtual_devices is set which is only available in ORT 1.24
     for (const auto& [device_id, platform] : npu_device_id_to_platform) {
@@ -438,23 +462,32 @@ OrtStatus* OpenVINOEpPluginFactory::CreateEp(const OrtHardwareDevice* const* dev
       return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, std::format("Only 1 device supported for compilation, found {}", num_devices).c_str());
     }
 
-    if (ov_device != "NPU") {
-      ORT_CXX_LOG(ort_logger, ORT_LOGGING_LEVEL_ERROR, "Incorrect ov_device for compilation, only NPU is supported");
-      return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, std::format("Incorrect ov_device for compilation, only NPU is supported").c_str());
-    }
+    if (ov_device == "GPU") {
+      if (!virtual_gpu_target_) {
+        ORT_CXX_LOG(ort_logger, ORT_LOGGING_LEVEL_ERROR, "No GPU device descriptor for device-less compilation");
+        return ort_api.CreateStatus(
+            ORT_INVALID_ARGUMENT,
+            std::format("GPU compilation without a device requires env config entry '{}'", gpu_device_descriptor_env_key_).c_str());
+      }
+      // The GPU plugin compiles for the described device with no driver or OpenCL call.
+      options.provider_options_.SetLoadConfigOption("GPU", gpu_compilation_device_descriptor_key_, virtual_gpu_target_->descriptor);
+    } else if (ov_device == "NPU") {
+      // Add NPU platform to provider options for virtual devices
+      auto device_id = ort_api.HardwareDevice_DeviceId(devices[0]);
+      auto itr = npu_device_id_to_platform.find(device_id);
+      if (itr == npu_device_id_to_platform.end()) {
+        ORT_CXX_LOG(ort_logger, ORT_LOGGING_LEVEL_ERROR, "Unsupported NPU device ID");
+        return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, std::format("Unsupported NPU device ID: 0x{:X}", device_id).c_str());
+      } else {
+        options.provider_options_.SetLoadConfigOption("NPU", "NPU_PLATFORM", itr->second);
+      }
 
-    // Add NPU platform to provider options for virtual devices
-    auto device_id = ort_api.HardwareDevice_DeviceId(devices[0]);
-    auto itr = npu_device_id_to_platform.find(device_id);
-    if (itr == npu_device_id_to_platform.end()) {
-      ORT_CXX_LOG(ort_logger, ORT_LOGGING_LEVEL_ERROR, "Unsupported NPU device ID");
-      return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, std::format("Unsupported NPU device ID: 0x{:X}", device_id).c_str());
+      // Set NPU_COMPILER_TYPE to PLUGIN to disable fallback to compiler in driver
+      options.provider_options_.SetLoadConfigOption("NPU", "NPU_COMPILER_TYPE", "PLUGIN");
     } else {
-      options.provider_options_.SetLoadConfigOption("NPU", "NPU_PLATFORM", itr->second);
+      ORT_CXX_LOG(ort_logger, ORT_LOGGING_LEVEL_ERROR, "Incorrect ov_device for compilation, only NPU and GPU are supported");
+      return ort_api.CreateStatus(ORT_INVALID_ARGUMENT, "Incorrect ov_device for compilation, only NPU and GPU are supported");
     }
-
-    // Set NPU_COMPILER_TYPE to PLUGIN to disable fallback to compiler in driver
-    options.provider_options_.SetLoadConfigOption("NPU", "NPU_COMPILER_TYPE", "PLUGIN");
   }
 
   // Meta-device factories (HETERO/AUTO) leave memory_infos default-constructed (all null);
@@ -672,6 +705,25 @@ OrtStatus* CreateEpFactories(const char* /*registration_name*/, const OrtApiBase
     return hardware_device_type_status;
   }
 
+  std::optional<VirtualGpuTarget> virtual_gpu_target;
+  if (allow_virtual_devices) {
+    auto env_configs = Ort::GetEnvConfigEntries();
+    const char* device_id = env_configs.GetValue(OpenVINOEpPluginFactory::hardware_device_id_env_key_);
+    const char* descriptor = env_configs.GetValue(OpenVINOEpPluginFactory::gpu_device_descriptor_env_key_);
+    if (device_id != nullptr && descriptor != nullptr && *descriptor != '\0') {
+      char* end = nullptr;
+      const unsigned long parsed_id = std::strtoul(device_id, &end, 16);
+      if (end == device_id || *end != '\0') {
+        return Ort::Status(std::format("Invalid value '{}' for '{}': expected a hexadecimal device ID.", device_id,
+                                       OpenVINOEpPluginFactory::hardware_device_id_env_key_)
+                               .c_str(),
+                           ORT_INVALID_ARGUMENT)
+            .release();
+      }
+      virtual_gpu_target = VirtualGpuTarget{static_cast<uint32_t>(parsed_id), descriptor};
+    }
+  }
+
   std::vector<std::string> supported_factories{""};
   std::shared_ptr<ov::Core> ov_core;
   {
@@ -692,7 +744,7 @@ OrtStatus* CreateEpFactories(const char* /*registration_name*/, const OrtApiBase
   size_t factory_index = 0;
   for (const auto& device_name : supported_factories) {
     // Create a factory for this specific device
-    factories[factory_index++] = new OpenVINOEpPluginFactory(device_name, allow_virtual_devices, hardware_device_type_filter, ov_core, default_logger);
+    factories[factory_index++] = new OpenVINOEpPluginFactory(device_name, allow_virtual_devices, hardware_device_type_filter, virtual_gpu_target, ov_core, default_logger);
   }
 
   *num_factories = factory_index;

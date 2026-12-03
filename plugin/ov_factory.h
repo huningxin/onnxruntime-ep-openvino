@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,10 +21,18 @@
 namespace onnxruntime {
 namespace openvino_ep_plugin {
 
+// Target of device-less GPU compilation, supplied through env config entries by a host that
+// collected it in a process with GPU access (ov::current_device_descriptor on the real device).
+struct VirtualGpuTarget {
+  uint32_t device_id{0};   // PCI device ID the virtual OrtHardwareDevice reports.
+  std::string descriptor;  // Passed back unchanged as ov::compilation_device_descriptor.
+};
+
 class OpenVINOEpPluginFactory : public OrtEpFactory {
  public:
   OpenVINOEpPluginFactory(const std::string& ov_device, bool allow_virtual_devices,
                           std::set<OrtHardwareDeviceType> hardware_device_type_filter,
+                          std::optional<VirtualGpuTarget> virtual_gpu_target,
                           std::shared_ptr<ov::Core> ov_core, const OrtLogger* logger);
   virtual ~OpenVINOEpPluginFactory() = default;
 
@@ -124,6 +133,11 @@ class OpenVINOEpPluginFactory : public OrtEpFactory {
   static constexpr const char* provider_name_ = OpenVINOEpPlugin::provider_name_;
   static constexpr const char* ov_meta_device_key_ = "ov_meta_device";
   static constexpr const char* hardware_device_type_env_key_ = "ep.openvinoexecutionprovider.hardware_device_type";
+  // Env config entries describing the GPU to compile for when only virtual devices are enumerated.
+  // Both must be set for a virtual GPU device to be offered.
+  static constexpr const char* hardware_device_id_env_key_ = "ep_factory.OpenVINOExecutionProvider.hardware_device_id";
+  static constexpr const char* gpu_device_descriptor_env_key_ = "ep_factory.OpenVINOExecutionProvider.gpu_device_descriptor";
+  static constexpr const char* gpu_compilation_device_descriptor_key_ = "COMPILATION_DEVICE_DESCRIPTOR";
 
   std::string MatchOvDevice(const Ort::ConstHardwareDevice& hw_device);
   static OrtStatus* ParseHardwareDeviceTypeFilter(const char* value, std::set<OrtHardwareDeviceType>& out_filter);
@@ -147,6 +161,7 @@ class OpenVINOEpPluginFactory : public OrtEpFactory {
 
   bool allow_virtual_devices_{false};
   std::set<OrtHardwareDeviceType> hardware_device_type_filter_;
+  std::optional<VirtualGpuTarget> virtual_gpu_target_;
   using unique_hw_device = std::unique_ptr<OrtHardwareDevice, std::function<void(OrtHardwareDevice*)>>;
   std::vector<unique_hw_device> hw_devices_;
 

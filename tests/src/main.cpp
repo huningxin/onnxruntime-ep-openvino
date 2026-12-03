@@ -38,6 +38,17 @@ static Ort::Env MakeEnv() {
   if (get_environment_variable("OVEP_TESTS_ALLOW_VIRTUAL_DEVICES").has_value()) {
     config_entries.Add("allow_virtual_devices", "1");
   }
+  // Device-less GPU compilation target: PCI device ID (hex) plus a file holding the GPU's
+  // CURRENT_DEVICE_DESCRIPTOR, collected on a machine with the device.
+  auto gpu_device_id = get_environment_variable("OVEP_TESTS_GPU_DEVICE_ID");
+  auto gpu_descriptor_file = get_environment_variable("OVEP_TESTS_GPU_DEVICE_DESCRIPTOR_FILE");
+  if (gpu_device_id && gpu_descriptor_file) {
+    std::ifstream file(*gpu_descriptor_file, std::ios::binary);
+    std::stringstream descriptor;
+    descriptor << file.rdbuf();
+    config_entries.Add("ep_factory.OpenVINOExecutionProvider.hardware_device_id", gpu_device_id->c_str());
+    config_entries.Add("ep_factory.OpenVINOExecutionProvider.gpu_device_descriptor", descriptor.str().c_str());
+  }
 
   OrtEnvCreationOptions options{};
   options.version = ORT_API_VERSION;
